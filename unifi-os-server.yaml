@@ -1,0 +1,303 @@
+#cloud-config
+# =====================================================================
+# Novocom - Ubuntu Server 26.04 + UniFi OS Server - autoinstall template
+# One file for all clients. Lives on the Ventoy drive.
+#
+# The installer stops only at:
+#   1. Storage screen + "Confirm destructive action" -> check the chosen disk, confirm
+#   2. Profile screen                -> server name, username, password (per client)
+#   3. End: "Reboot Now", then "remove the installation medium" -> pull the USB, Enter
+# Everything else is automatic:
+#   - whole disk to the system (LVM, root grown to all space)  - Jerusalem time zone
+#   - OpenSSH server                              - DHCP address frozen as static
+#   - chrony: il.pool.ntp.org + gateway           - UniFi OS Server on first boot
+#
+# Logs on the installed server:
+#   /var/log/novocom-autoinstall.log   (install-time steps)
+#   /var/log/novocom-firstboot.log     (first boot: updates + UniFi install)
+# The console login screen shows the UniFi setup status and address.
+# =====================================================================
+autoinstall:
+  version: 1
+
+  # Two screens are asked: storage (shows every disk, the chosen one marked,
+  # then the installer's own "confirm destructive action") and profile.
+  interactive-sections:
+    - storage
+    - identity
+
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  timezone: Asia/Jerusalem
+
+  ssh:
+    install-server: true
+    allow-pw: true
+
+  # Whole disk, all of it to the root volume (fixes the "only ~100 GB" issue).
+  # The early-command below replaces "size: largest" with the exact internal disk,
+  # skipping USB / removable disks and the Ventoy drive.
+  storage:
+    layout:
+      name: lvm
+      sizing-policy: all
+      match:
+        size: largest
+
+  updates: all
+  shutdown: reboot
+
+  early-commands:
+    - |
+      cat > /tmp/novocom-pick-disk.sh <<'EOF'
+      #!/bin/bash
+      # Pick the largest internal disk. Never a USB/removable disk, never the Ventoy drive.
+      LOG=/tmp/novocom-pick-disk.log
+      exec >>"$LOG" 2>&1
+      echo "== pick-disk $(date -Is)"
+      lsblk -dbn -o NAME,TYPE,TRAN,RM,RO,SIZE,MODEL || true
+      vt_disks=""
+      for lbl in Ventoy VTOYEFI; do
+        p=$(blkid -L "$lbl" 2>/dev/null) || continue
+        d=$(lsblk -no PKNAME "$p" 2>/dev/null | head -1)
+        [ -n "$d" ] && vt_disks="$vt_disks $d"
+      done
+      echo "ventoy disks:${vt_disks:- none}"
+      best=""; best_size=0
+      while IFS= read -r line; do
+        NAME=""; TYPE=""; TRAN=""; RM=""; RO=""; SIZE=0
+        eval "$line"
+        [ "$TYPE" = disk ] || continue
+        [ "$RO" = 1 ] && continue
+        [ "$RM" = 1 ] && continue
+        [ "$TRAN" = usb ] && continue
+        case "$NAME" in loop*|sr*|zram*|ram*|dm-*|md*|fd*) continue ;; esac
+        case " $vt_disks " in *" $NAME "*) continue ;; esac
+        [ "${SIZE:-0}" -lt 20000000000 ] && continue   # under 20 GB: not a target
+        if [ "$SIZE" -gt "$best_size" ]; then best="$NAME"; best_size="$SIZE"; fi
+      done < <(lsblk -dbnP -o NAME,TYPE,TRAN,RM,RO,SIZE)
+      if [ -z "$best" ]; then
+        echo "NO SAFE TARGET DISK FOUND - install will stop instead of guessing"
+        best="NO-SAFE-DISK-FOUND"
+      fi
+      echo "target: /dev/$best ($best_size bytes)"
+      sed -i "s#^\( *\)size: largest\$#\1path: /dev/$best#" /autoinstall.yaml
+      grep -n "path: /dev/" /autoinstall.yaml || echo "WARNING: match line not replaced"
+      EOF
+      bash /tmp/novocom-pick-disk.sh
+
+  late-commands:
+    # 0) Give the root volume all free space in the volume group. With the storage
+    #    screen open the installer keeps only half the disk for "/" (seen in testing).
+    - |
+      LOG=/target/var/log/novocom-autoinstall.log
+      mkdir -p /target/var/log
+      echo "== grow root $(date -Is)" >> "$LOG"
+      ROOTDEV=$(findmnt -no SOURCE /target)
+      echo "root device: $ROOTDEV" >> "$LOG"
+      if lvs "$ROOTDEV" >/dev/null 2>&1; then
+        lvextend -l +100%FREE -r "$ROOTDEV" >> "$LOG" 2>&1 || echo "lvextend: nothing to grow or failed" >> "$LOG"
+      else
+        echo "root is not an LVM volume - skipped" >> "$LOG"
+      fi
+      df -h /target >> "$LOG" 2>&1
+
+    # 1) Freeze the DHCP address the installer got as a static address.
+    - |
+      cat > /tmp/novocom-net2static.sh <<'EOF'
+      #!/bin/bash
+      T="${TARGET:-/target}"
+      LOG="$T/var/log/novocom-autoinstall.log"
+      mkdir -p "$T/var/log"
+      exec >>"$LOG" 2>&1
+      echo "== net2static $(date -Is)"
+      cp /tmp/novocom-pick-disk.log "$T/var/log/" 2>/dev/null || true
+      route=$(ip -4 route show default | head -1)
+      if [ -z "$route" ]; then
+        echo "No default route during install - keeping DHCP."
+        exit 0
+      fi
+      gw=$(awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}' <<<"$route")
+      dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$route")
+      cidr=$(ip -4 -o addr show dev "$dev" scope global | awk '{print $4; exit}')
+      mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null)
+      dns=$(resolvectl dns "$dev" 2>/dev/null | sed 's/^[^:]*: *//' | tr ' ' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}$')
+      [ -z "$dns" ] && dns=$(awk '/^nameserver/{print $2}' /etc/resolv.conf | grep -E '^[0-9]+(\.[0-9]+){3}$' | grep -v '^127\.')
+      [ -z "$dns" ] && dns="$gw"
+      dns=$(printf '%s\n%s\n' "$dns" "1.1.1.1" | awk 'NF && !seen[$0]++' | head -3)
+      echo "dev=$dev mac=$mac addr=$cidr gw=$gw dns=$(echo $dns)"
+      if [ -z "$gw" ] || [ -z "$dev" ] || [ -z "$cidr" ] || [ -z "$mac" ]; then
+        echo "Missing network facts - keeping DHCP."
+        exit 0
+      fi
+      mkdir -p "$T/root/netplan-installer-backup"
+      cp -a "$T"/etc/netplan/*.yaml "$T/root/netplan-installer-backup/" 2>/dev/null || true
+      rm -f "$T"/etc/netplan/*.yaml
+      dns_list=$(echo $dns | sed 's/ /, /g')
+      cat > "$T/etc/netplan/01-novocom-static.yaml" <<NETPLAN
+      network:
+        version: 2
+        renderer: networkd
+        ethernets:
+          lan0:
+            match:
+              macaddress: "$mac"
+            set-name: "$dev"
+            dhcp4: false
+            dhcp6: false
+            addresses: [$cidr]
+            routes:
+              - to: default
+                via: $gw
+            nameservers:
+              addresses: [$dns_list]
+      NETPLAN
+      chmod 600 "$T/etc/netplan/01-novocom-static.yaml"
+      mkdir -p "$T/etc/cloud/cloud.cfg.d"
+      echo "network: {config: disabled}" > "$T/etc/cloud/cloud.cfg.d/99-novocom-disable-network-config.cfg"
+      mkdir -p "$T/etc/novocom"
+      printf 'NOVOCOM_DEV=%s\nNOVOCOM_ADDR=%s\nNOVOCOM_GW=%s\n' "$dev" "$cidr" "$gw" > "$T/etc/novocom/install.env"
+      echo "static netplan written:"
+      cat "$T/etc/netplan/01-novocom-static.yaml"
+      EOF
+      bash /tmp/novocom-net2static.sh
+
+    # 2) Time sync: Israeli pool + the gateway (Ubuntu's secure NTS servers are blocked on school networks).
+    - |
+      cat > /tmp/novocom-chrony.sh <<'EOF'
+      #!/bin/bash
+      T="${TARGET:-/target}"
+      exec >>"$T/var/log/novocom-autoinstall.log" 2>&1
+      echo "== chrony $(date -Is)"
+      NOVOCOM_GW=""
+      [ -f "$T/etc/novocom/install.env" ] && . "$T/etc/novocom/install.env"
+      mkdir -p "$T/etc/chrony/sources.d" "$T/etc/chrony/conf.d"
+      {
+        echo "pool il.pool.ntp.org iburst"
+        [ -n "$NOVOCOM_GW" ] && echo "server $NOVOCOM_GW iburst"
+      } > "$T/etc/chrony/sources.d/local.sources"
+      echo "authselectmode ignore" > "$T/etc/chrony/conf.d/local-auth.conf"
+      cat "$T/etc/chrony/sources.d/local.sources"
+      EOF
+      bash /tmp/novocom-chrony.sh
+
+    # 3) First-boot service: updates, podman, download + install UniFi OS Server, show status on console.
+    - |
+      mkdir -p /target/usr/local/sbin /target/etc/systemd/system /target/etc/issue.d
+      cat > /target/usr/local/sbin/novocom-unifi-firstboot.sh <<'EOF'
+      #!/bin/bash
+      # Novocom first boot: system updates + UniFi OS Server. Safe to re-run.
+      set -u
+      LOG=/var/log/novocom-firstboot.log
+      exec >>"$LOG" 2>&1
+      STATE=/var/lib/novocom
+      DONE=$STATE/firstboot.done
+      API=https://download.svc.ui.com/v1/downloads/products/slugs/unifi-os-server
+      # Optional: a fixed installer link (x64) used only if the API lookup fails.
+      FALLBACK_URL=""
+      ISSUE=/etc/issue.d/novocom.issue
+      mkdir -p "$STATE"
+      log() { echo "[$(date -Is)] $*"; }
+      my_ip() { ip -4 -o addr show scope global | awk '{split($4,a,"/"); print a[1]; exit}'; }
+      status() { printf 'Novocom UniFi setup: %s\n%s\n\n' "$1" "${2:-}" > "$ISSUE"; log "STATUS: $1 ${2:-}"; }
+      [ -f "$DONE" ] && exit 0
+      log "== first boot start"
+      status "running" "Log: $LOG"
+
+      # 1. Internet
+      ok=0
+      for i in $(seq 1 30); do
+        if curl -s -m 10 -o /dev/null https://archive.ubuntu.com/; then ok=1; break; fi
+        sleep 10
+      done
+      if [ "$ok" != 1 ]; then
+        status "WAITING FOR INTERNET (retrying every 2 min)" "Log: $LOG"
+        exit 1
+      fi
+      chronyc -a makestep >/dev/null 2>&1 || true
+
+      # 2. Updates + prerequisites
+      export DEBIAN_FRONTEND=noninteractive
+      if [ ! -f "$STATE/apt.done" ]; then
+        apt-get update && \
+        apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade && \
+        apt-get -y install podman slirp4netns chrony curl python3 && \
+        touch "$STATE/apt.done" || { status "FAILED: package install (retrying)" "Log: $LOG"; exit 1; }
+      fi
+
+      # 3. UniFi OS Server
+      if ! command -v uosserver >/dev/null 2>&1; then
+        url=$(curl -fsS -m 30 --retry 3 "$API" 2>/dev/null | python3 -c '
+      import json, re, sys
+      try:
+          d = json.load(sys.stdin)
+      except Exception:
+          sys.exit(0)
+      rows = [x for x in d.get("downloads", []) if re.search(r"linux.*x64", x.get("name", ""), re.I) and x.get("file_url")]
+      def ver(x):
+          return tuple(int(p) for p in re.findall(r"\d+", str(x.get("version", ""))))
+      rows.sort(key=ver)
+      print(rows[-1]["file_url"] if rows else "")
+      ')
+        [ -z "$url" ] && url="$FALLBACK_URL"
+        case "$url" in
+          https://*.ubnt.com/*|https://*.ui.com/*) ;;
+          *) status "FAILED: no UniFi OS Server download link (retrying)" "Log: $LOG"; log "url='$url'"; exit 1 ;;
+        esac
+        log "installer url: $url"
+        inst=$STATE/uosserver-installer
+        curl -fL --retry 5 --retry-all-errors -m 1800 -o "$inst.part" "$url" && mv "$inst.part" "$inst" && chmod +x "$inst" \
+          || { status "FAILED: download (retrying)" "Log: $LOG"; exit 1; }
+        if grep -aq -- '--non-interactive' "$inst"; then
+          log "running installer --non-interactive"
+          "$inst" --non-interactive </dev/null
+        else
+          log "running installer with y on stdin"
+          yes y | "$inst"
+        fi
+        rc=$?
+        log "installer exit code: $rc"
+        if ! command -v uosserver >/dev/null 2>&1; then
+          status "FAILED: UniFi OS Server install (retrying)" "Log: $LOG"
+          exit 1
+        fi
+      fi
+
+      # 4. Wait for the web UI
+      for i in $(seq 1 60); do
+        ss -ltn 2>/dev/null | grep -q ':11443 ' && break
+        sleep 10
+      done
+      ip=$(my_ip)
+      if ss -ltn 2>/dev/null | grep -q ':11443 '; then
+        status "READY" "Open https://$ip:11443 (one browser tab only)"
+        touch "$DONE"
+        systemctl disable novocom-unifi-firstboot.service >/dev/null 2>&1 || true
+        log "== done"
+        exit 0
+      fi
+      status "INSTALLED, WEB UI NOT UP YET (retrying)" "Log: $LOG"
+      exit 1
+      EOF
+      chmod 755 /target/usr/local/sbin/novocom-unifi-firstboot.sh
+      cat > /target/etc/systemd/system/novocom-unifi-firstboot.service <<'EOF'
+      [Unit]
+      Description=Novocom first boot - updates and UniFi OS Server
+      Wants=network-online.target
+      After=network-online.target
+      ConditionPathExists=!/var/lib/novocom/firstboot.done
+      StartLimitIntervalSec=0
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/sbin/novocom-unifi-firstboot.sh
+      Restart=on-failure
+      RestartSec=120
+
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+      printf 'Novocom UniFi setup: waiting for first boot\n\n' > /target/etc/issue.d/novocom.issue
+      curtin in-target -- systemctl enable novocom-unifi-firstboot.service
+      echo "== firstboot service installed $(date -Is)" >> /target/var/log/novocom-autoinstall.log
